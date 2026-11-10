@@ -21,6 +21,8 @@ using System.Collections.Generic;
 using System.IO;
 using Orts.Formats.Msts;
 using Orts.Parsers.Msts;
+using Orts.Simulation.RollingStocks.SubSystems.Brakes.MSTS;
+using ORTS.Scripting.Api;
 
 namespace Orts.Simulation.RollingStocks.SubSystems.Controllers
 {
@@ -142,6 +144,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems.Controllers
             if (!Locomotive.IsPlayerTrain) return;
 
             bool forceSelectingMPC = haveCruiseControl && controllerBinding == ControllerBinding.Throttle && Locomotive.CruiseControl.UseThrottleAsForceSelector;
+            var previousPosition = controllerPosition;
             ReloadPositions();
             elapsedSecondsFromLastChange += elapsedClockSeconds;
             if (checkNeutral)
@@ -165,6 +168,23 @@ namespace Orts.Simulation.RollingStocks.SubSystems.Controllers
                     Locomotive.CruiseControl.SpeedSelMode = CruiseControl.SpeedSelectorMode.Neutral;
                 EmergencyBrakes();
                 return;
+            }
+            if (CanControlTrainBrake && previousPosition == ControllerPosition.Drive && controllerPosition == ControllerPosition.Neutral)
+            {
+                var brakeController = Locomotive.TrainBrakeController;
+                if (brakeController.TrainBrakeControllerState == ControllerState.Release)
+                {
+                    // Running holds the equalizing reservoir pressure and keeps the air brake feed valve active.
+                    var holdNotch = Locomotive.BrakeSystem is AirSinglePipe
+                        ? brakeController.Notches.Find(notch => notch.Type == ControllerState.Running)
+                        : null;
+                    holdNotch ??= brakeController.Notches.Find(notch => notch.Type == ControllerState.Neutral);
+                    if (holdNotch != null)
+                    {
+                        Locomotive.StopTrainBrakeDecrease();
+                        Locomotive.SetTrainBrakeValue(holdNotch.Value);
+                    }
+                }
             }
             if (haveCruiseControl && Locomotive.CruiseControl.DynamicBrakePriority && controllerBinding != ControllerBinding.SelectedSpeed && !forceSelectingMPC) return;
 

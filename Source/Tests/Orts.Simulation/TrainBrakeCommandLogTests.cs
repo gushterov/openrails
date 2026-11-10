@@ -10,6 +10,7 @@ using Orts.Simulation;
 using Orts.Simulation.Physics;
 using Orts.Simulation.RollingStocks;
 using Orts.Simulation.RollingStocks.SubSystems;
+using Orts.Simulation.RollingStocks.SubSystems.Brakes.MSTS;
 using Orts.Simulation.RollingStocks.SubSystems.Controllers;
 using Orts.Simulation.RollingStocks.SubSystems.PowerSupplies;
 using ORTS.Common;
@@ -133,6 +134,82 @@ namespace Tests.Orts.Simulation
             for (int i = 0; i < 10000; i++) mpc.Update(1f / 120);
             Assert.Empty(log.CommandList);
             Assert.Equal(10000, script.Stops);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void DriveToNeutralHoldsPartiallyReleasedTrainBrakeDespitePipeLeak(bool automatic)
+        {
+            var (locomotive, _, _) = CreateLocomotive();
+            locomotive.CruiseControl = Uninitialized<CruiseControl>();
+            locomotive.CruiseControl.UseThrottleAsForceSelector = true;
+            locomotive.CruiseControl.SpeedRegMode = automatic ? CruiseControl.SpeedRegulatorMode.Auto : CruiseControl.SpeedRegulatorMode.Manual;
+            var brake = new ScriptedBrakeController(locomotive) { MaximumValue = 1, StepSize = 0.05f };
+            locomotive.TrainBrakeController = brake;
+            brake.Notches.AddRange(new[]
+            {
+                new MSTSNotch(0, 0, "TrainBrakesControllerReleaseStart", null, null),
+                new MSTSNotch(0.25f, 0, "TrainBrakesControllerRunningStart", null, null),
+                new MSTSNotch(0.8f, 0, "TrainBrakesControllerApplyStart", null, null),
+            });
+            locomotive.MainResPressurePSI = 100;
+            locomotive.MainResVolumeM3 = 0.3f;
+            locomotive.TrainBrakePipeLeakPSIorInHgpS = Bar.ToPSI(0.1f);
+            locomotive.BrakePipeChargingRatePSIorInHgpS = Bar.ToPSI(4.6f);
+            locomotive.BrakePipeTimeFactorS = 0.003f;
+            locomotive.AFMFilter = new IIRFilter(IIRFilter.FilterTypes.Butterworth, 1, IIRFilter.HzToRad(0.1f), 1);
+            var pipe = new AirSinglePipe(locomotive)
+            {
+                BrakeLine1PressurePSI = 55,
+                AngleCockAOpen = false,
+                AngleCockBOpen = false,
+            };
+            locomotive.BrakeSystem = pipe;
+            var train = locomotive.Train;
+            train.Cars = new List<TrainCar> { locomotive };
+            train.DPLeadUnits = new List<TrainCar> { locomotive };
+            train.LocoGroups = new List<List<TrainCar>>();
+            train.EqualReservoirPressurePSIorInHg = 55;
+            brake.CurrentValue = 0.8f;
+            brake.Initialize();
+            brake.Update(0);
+
+            var mpc = new MultiPositionController(locomotive) { CanControlTrainBrake = true, controllerBinding = ControllerBinding.Throttle };
+            mpc.PositionsList.Add(new MultiPositionController.Position("Drive", "Default", ""));
+            mpc.PositionsList.Add(new MultiPositionController.Position("Neutral", "Stable", ""));
+            mpc.Initialize();
+
+            const float frameTime = 1f / 60;
+            void AdvanceBrakeSimulation()
+            {
+                brake.Update(frameTime);
+                mpc.Update(frameTime);
+                brake.UpdatePressure(ref train.EqualReservoirPressurePSIorInHg, frameTime, ref train.BrakeLine4);
+                pipe.PropagateBrakePressure(frameTime);
+            }
+
+            for (int i = 0; i < 60; i++)
+                AdvanceBrakeSimulation();
+            Assert.Equal(ControllerState.Release, brake.TrainBrakeControllerState);
+            Assert.InRange(pipe.BrakeLine1PressurePSI, 55.01f, brake.MaxPressurePSI - 0.01f);
+
+            float heldPipePressure = pipe.BrakeLine1PressurePSI;
+            float heldReservoirPressure = train.EqualReservoirPressurePSIorInHg;
+            mpc.DoMovement(MultiPositionController.Movement.Aft);
+            for (int i = 0; i < 300; i++)
+            {
+                AdvanceBrakeSimulation();
+                Assert.Equal(ControllerState.Running, brake.TrainBrakeControllerState);
+                Assert.InRange(pipe.BrakeLine1PressurePSI, heldPipePressure - 0.1f, heldPipePressure + 0.1f);
+            }
+            Assert.Equal(heldReservoirPressure, train.EqualReservoirPressurePSIorInHg, 3);
+
+            mpc.DoMovement(MultiPositionController.Movement.Forward);
+            for (int i = 0; i < 30; i++)
+                AdvanceBrakeSimulation();
+            Assert.Equal(ControllerState.Release, brake.TrainBrakeControllerState);
+            Assert.True(pipe.BrakeLine1PressurePSI > heldPipePressure + 0.1f);
         }
 
         [Theory]

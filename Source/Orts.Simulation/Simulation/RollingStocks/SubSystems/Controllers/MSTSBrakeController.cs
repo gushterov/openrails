@@ -68,15 +68,20 @@ namespace Orts.Simulation.RollingStocks.SubSystems.Controllers
         public override float Update(float elapsedSeconds)
         {
             float value = NotchController.Update(elapsedSeconds);
-            SetCurrentValue(value);
-            IntermediateValue = NotchController.IntermediateValue;
-            SetUpdateValue(NotchController.UpdateValue);
-            CurrentNotch = NotchController.CurrentNotch;
+            PublishNotchPosition();
             if (DynamicBrakeBlendingTable != null)
             {
                 SetDynamicBrakeIntervention(DynamicBrakeBlendingTable.Get(CurrentValue(), SpeedMpS()));
             }
             return value;
+        }
+
+        void PublishNotchPosition()
+        {
+            SetCurrentValue(NotchController.CurrentValue);
+            IntermediateValue = NotchController.IntermediateValue;
+            SetUpdateValue(NotchController.UpdateValue);
+            CurrentNotch = NotchController.CurrentNotch;
         }
 
         // Train Brake Controllers
@@ -355,6 +360,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems.Controllers
                     {
                         float newValue = value ?? 0F;
                         NotchController.SetValue(newValue);
+                        PublishNotchPosition();
                     }
                     break;
 
