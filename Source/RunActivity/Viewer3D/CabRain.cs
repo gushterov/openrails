@@ -51,6 +51,7 @@ namespace Orts.Viewer3D
         Matrix Identity = Matrix.Identity;
         Pane CurrentPane;
         Texture2D CabTexture;
+        bool NightMode;
 
         internal CabRain(Viewer viewer)
         {
@@ -95,7 +96,7 @@ namespace Orts.Viewer3D
             return sweep;
         }
 
-        internal void PrepareFrame(RenderFrame frame, CabViewFile cab, int location, Texture2D texture, float seconds, bool wipers)
+        internal void PrepareFrame(RenderFrame frame, CabViewFile cab, int location, Texture2D texture, bool nightMode, float seconds, bool wipers)
         {
             var weather = Viewer.Simulator.Weather;
             // Both rain and melting snow leave water on the cab glass.
@@ -118,6 +119,7 @@ namespace Orts.Viewer3D
 
             CurrentPane = Panes[cab][location];
             CabTexture = texture;
+            NightMode = nightMode;
             if (CurrentPane.State.Wetness > 0.002f && CurrentPane.Mask != SharedMaterialManager.MissingTexture)
                 frame.AddPrimitive(Material, this, RenderPrimitiveGroup.Cab, ref Identity);
         }
@@ -150,6 +152,7 @@ namespace Orts.Viewer3D
             Effect.Parameters["Wetness"].SetValue(pane.State.Wetness);
             Effect.Parameters["PaneAspect"].SetValue((float)Viewer.CabWidthPixels / Viewer.CabHeightPixels);
             Effect.Parameters["Daylight"].SetValue(MathHelper.Clamp((Viewer.MaterialManager.sunDirection.Y + 0.1f) / 0.3f, 0, 1));
+            Effect.Parameters["NightMode"].SetValue(NightMode ? 1f : 0f);
             Material.SpriteBatch.Draw(CabTexture, position, rect, Color.White, 0,
                 new Vector2(CabTexture.Width / 2, CabTexture.Height / 2), scale, SpriteEffects.None, 0);
         }

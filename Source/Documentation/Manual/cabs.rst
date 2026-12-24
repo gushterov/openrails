@@ -25,7 +25,8 @@ transparent parts of the cab background identify the glass: black alpha allows
 rain, white alpha blocks it, and intermediate alpha gives partial coverage.
 Instruments are drawn over this layer. Snow uses the same droplets to represent
 water from melting flakes. Existing water dries gradually after precipitation
-stops or the train enters a tunnel.
+stops or the train enters a tunnel. The drops are darker while the cab is in night
+mode, including in tunnels.
 
 An optional ``CabViewWindowFile`` immediately after each ``CabViewFile`` can
 provide a separate ACE or DDS alpha mask. Use the same full-image layout as the

@@ -198,6 +198,9 @@ namespace Orts.Simulation.RollingStocks.SubSystems
         public float SamplingPeriodS = 0.02f;
         private float timeSinceLastUpdateS = 0;
         private const float SpeedToleranceMpS = 0.2f; // Deadband around requested speed before CC reacts
+        private const float SpeedCorrectionTimeS = 4;
+        private const float BalancingForceFilterTimeS = 2;
+        private float? balancingForceN;
 
 
         public bool SelectedSpeedPressed = false;
@@ -469,6 +472,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 ThrottlePercent = null;
                 DynamicBrakePercent = null;
                 TrainBrakePercent = 0;
+                balancingForceN = null;
                 return;
             }
 
@@ -565,7 +569,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 }
                 else if (TrainBrakePriority && (TrainBrakeCommandHasPriorityOverCruiseControl || TrainBrakeCommandHasPriorityOverAcceleratingCruiseControl && CCThrottleOrDynBrakePercent > 0)
                     || DynamicBrakePriority || (ThrottleNeutralPosition && SelectedSpeedMpS == 0) ||
-                    (SelectedMaxAccelerationPercent == 0 && !(MPCIsCoasting && CCThrottleOrDynBrakePercent < 0)) ||
+                    (SelectedMaxAccelerationPercent == 0 && !(MPCIsCoasting && CCThrottleOrDynBrakePercent != 0)) ||
                     (ForceResetRequiredAfterBraking && (TrainBrakeCommandHasPriorityOverAcceleratingCruiseControl && (CCThrottleOrDynBrakePercent > 0 || TrainBrakeCommandHasPriorityOverCruiseControl)) &&
                         (!WasForceReset || (WasBraking && SelectedMaxAccelerationPercent > 0))))
                 {
@@ -604,6 +608,8 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                     Locomotive.ThrottleController.SetPercent(0);
                 }
             }
+            if (!IsActive)
+                balancingForceN = null;
 
             if (SpeedRegMode == SpeedRegulatorMode.Manual)
                 SkipThrottleDisplay = false;
@@ -1226,15 +1232,19 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 firstIteration = false;
             }
 
-            float rawDeltaSpeedMpS = SetSpeedMpS - AbsWheelSpeedMpS;
-            float deltaSpeedMpS = rawDeltaSpeedMpS;
+            float setSpeedMpS = SetSpeedMpS;
+            float deltaSpeedMpS = setSpeedMpS - AbsWheelSpeedMpS;
             if (Math.Abs(deltaSpeedMpS) <= SpeedToleranceMpS)
                 deltaSpeedMpS = 0;
 
-            bool regulateTractionForce = UseLocomotiveForceRamps && Locomotive.Train.MassKg > 0 &&
+            bool regulateForce = UseLocomotiveForceRamps && Locomotive.UsesStandardTractionForceCalculation && Locomotive.Train.MassKg > 0 &&
+                Locomotive.Direction != Direction.N &&
                 (Locomotive.HasCruiseControlForceRamp(false, true, false) ||
                  Locomotive.HasCruiseControlForceRamp(false, false, false) ||
-                 Locomotive.HasCruiseControlForceRamp(false, false, true));
+                 Locomotive.HasCruiseControlForceRamp(false, false, true) ||
+                 Locomotive.HasCruiseControlForceRamp(true, true, false) ||
+                 Locomotive.HasCruiseControlForceRamp(true, false, false) ||
+                 Locomotive.HasCruiseControlForceRamp(true, false, true));
 
             // Anticipate force ramp delays: estimate how much speed we may still gain/lose
             // while tractive/dynamic brake force ramps down to zero.
@@ -1260,9 +1270,10 @@ namespace Orts.Simulation.RollingStocks.SubSystems
             // Effective deltas that consider residual acceleration/deceleration during ramp-down
             float deltaForAccel = deltaSpeedMpS - accelMarginMpS;
             float deltaForBrake = deltaSpeedMpS + brakeMarginMpS;
-            // Lowering the MPC force limit must not release downhill speed regulation while
-            // the selected limit still permits braking. Coasting must never request traction.
-            bool mpcRegulatesBraking = MPCIsCoasting && SelectedMaxAccelerationPercent > 0 && CCThrottleOrDynBrakePercent <= 0;
+            // Keep regulating while V lowers the force limit. V can retain or reduce
+            // existing traction, and still allows automatic braking.
+            bool mpcIsCoasting = MPCIsCoasting;
+            bool mpcRegulatesSpeed = mpcIsCoasting && SelectedMaxAccelerationPercent > 0;
             if (SpeedSelMode == SpeedSelectorMode.Parking && !EngineBrakePriority)
             {
                 if (CCThrottleOrDynBrakePercent > 0 || AbsWheelSpeedMpS == 0)
@@ -1273,7 +1284,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 if (AbsWheelSpeedMpS < (SpeedIsMph ? MpS.FromMpH(ParkingBrakeEngageSpeed) : MpS.FromKpH(ParkingBrakeEngageSpeed)))
                     Locomotive.SetEngineBrakePercent(ParkingBrakePercent);
             }
-            else if (!mpcRegulatesBraking && (SpeedSelMode == SpeedSelectorMode.Neutral || SpeedSelMode < SpeedSelectorMode.Start && !SpeedRegulatorOptions.Contains("startfromzero") && AbsWheelSpeedMpS < SafeSpeedForAutomaticOperationMpS))
+            else if (!mpcRegulatesSpeed && (SpeedSelMode == SpeedSelectorMode.Neutral || SpeedSelMode < SpeedSelectorMode.Start && !SpeedRegulatorOptions.Contains("startfromzero") && AbsWheelSpeedMpS < SafeSpeedForAutomaticOperationMpS))
             {
                 // BE holds the demand until V has reduced the selected traction limit to zero.
                 bool mpcHoldsDemand = UseThrottleAsForceSelector && SelectedMaxAccelerationPercent > 0 &&
@@ -1282,7 +1293,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                          mpc.controllerPosition == ControllerPosition.DynamicBrakeIncreaseFast)) == true;
                 if (mpcHoldsDemand)
                     TrainBrakePercent = 0;
-                else if (deltaSpeedMpS >= 0 || MPCIsCoasting)
+                else if (deltaSpeedMpS >= 0 || mpcIsCoasting)
                 {
                     // Progressively stop accelerating/braking: reach 0
                     if (CCThrottleOrDynBrakePercent < 0) IncreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, 0);
@@ -1324,26 +1335,36 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 }
             }
 
-            if (mpcRegulatesBraking || (AbsWheelSpeedMpS > SafeSpeedForAutomaticOperationMpS || SpeedSelMode == SpeedSelectorMode.Start || SpeedRegulatorOptions.Contains("startfromzero")) && (SpeedSelMode != SpeedSelectorMode.Neutral && SpeedSelMode != SpeedSelectorMode.Parking))
+            bool regulateSpeed = mpcRegulatesSpeed || (AbsWheelSpeedMpS > SafeSpeedForAutomaticOperationMpS || SpeedSelMode == SpeedSelectorMode.Start || SpeedRegulatorOptions.Contains("startfromzero")) && (SpeedSelMode != SpeedSelectorMode.Neutral && SpeedSelMode != SpeedSelectorMode.Parking);
+            if (!regulateSpeed || !regulateForce)
+                balancingForceN = null;
+            if (regulateSpeed)
             {
                 float coeff = Math.Max(MpS.FromMpS(Locomotive.WheelSpeedMpS, !SpeedIsMph) / 100 * 1.2f, 1);
-                if (deltaSpeedMpS >= 0)
+                if (regulateForce)
+                {
+                    RegulateForce(elapsedClockSeconds, setSpeedMpS, AbsWheelSpeedMpS, mpcRegulatesSpeed);
+                    if (deltaSpeedMpS >= 0)
+                        TrainBrakePercent = 0;
+                    else if (CCThrottleOrDynBrakePercent <= 0 && (UseTrainBrakeAndDynBrake || !Locomotive.DynamicBrakeAvailable))
+                        SetTrainBrake(elapsedClockSeconds, deltaSpeedMpS);
+                }
+                else if (deltaSpeedMpS >= 0)
                 {
                     AccelerationDemandMpSS = (float)Math.Sqrt(StartReducingSpeedDelta * coeff * deltaSpeedMpS);
-                    if ((SpeedSelMode == SpeedSelectorMode.On || SpeedSelMode == SpeedSelectorMode.Start || mpcRegulatesBraking) && CCThrottleOrDynBrakePercent < 0)
+                    if ((SpeedSelMode == SpeedSelectorMode.On || SpeedSelMode == SpeedSelectorMode.Start || mpcRegulatesSpeed) && CCThrottleOrDynBrakePercent < 0)
                     {
                         IncreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, 0);
                     }
+                    if (mpcRegulatesSpeed && CCThrottleOrDynBrakePercent > SelectedMaxThrottlePercent)
+                        DecreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, SelectedMaxThrottlePercent);
                     TrainBrakePercent = 0;
                 }
                 else // start braking
                 {
                     if (CCThrottleOrDynBrakePercent > 0)
                     {
-                        // Force regulation can reduce traction below the balancing
-                        // effort to lose a small overspeed without cutting all power.
-                        if (!regulateTractionForce)
-                            DecreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, 0);
+                        DecreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, 0);
                     }
                     else
                     {
@@ -1378,48 +1399,16 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                     }
                 }
 
-                if (Locomotive.Direction != Direction.N && !mpcRegulatesBraking)
+                if (!regulateForce && Locomotive.Direction != Direction.N && !mpcRegulatesSpeed)
                 {
                     float a = 0;
                     float demandedPercent = 0;
-                    if (CCThrottleOrDynBrakePercent >= 0 && (regulateTractionForce || RelativeAccelerationMpSS < AccelerationDemandMpSS))
-                    {
-                        float newThrottle = 0;
-                        // calculate new max force if MaxPowerThreshold is set
-                        if (MaxPowerThreshold > 0)
-                        {
-                            float currentSpeed = MpS.FromMpS(AbsWheelSpeedMpS, !SpeedIsMph);
-                            float percentComplete = (int)Math.Round((double)(100 * currentSpeed) / MaxPowerThreshold);
-                            if (percentComplete > 100)
-                                percentComplete = 100;
-                            newThrottle = percentComplete;
-                        }
-                        if (ForceStepsThrottleTable.Count > 0 && !SpeedRegulatorMaxForcePercentUnits)
-                        {
-                            demandedPercent = ForceStepsThrottleTable[(int)selectedMaxAccelerationStep - 1];
-                            if (AccelerationTable.Count > 0)
-                                a = AccelerationTable[(int)selectedMaxAccelerationStep - 1];
-                        }
-                        else
-                            demandedPercent = SelectedMaxAccelerationPercent;
-                        if (demandedPercent < newThrottle)
-                            demandedPercent = newThrottle;
-                    }
-                    if (reducingForce)
-                    {
-                        if (demandedPercent > PowerReductionValue)
-                            demandedPercent = PowerReductionValue;
-                    }
-                    if (CCThrottleOrDynBrakePercent >= 0 && (regulateTractionForce
-                        ? deltaSpeedMpS >= 0 || CCThrottleOrDynBrakePercent > 0
-                        : deltaSpeedMpS > 0))
+                    if (CCThrottleOrDynBrakePercent >= 0 && RelativeAccelerationMpSS < AccelerationDemandMpSS)
+                        demandedPercent = GetThrottleLimitPercent(AbsWheelSpeedMpS, out a);
+                    if (CCThrottleOrDynBrakePercent >= 0 && deltaSpeedMpS > 0)
                     {
                         float? target = null;
-                        if (regulateTractionForce)
-                        {
-                            target = CalculateTractionDemand(rawDeltaSpeedMpS, coeff, demandedPercent, a);
-                        }
-                        else if (a > 0 && MpS.FromMpS(Locomotive.WheelSpeedMpS, !SpeedIsMph) > 5)
+                        if (a > 0 && MpS.FromMpS(Locomotive.WheelSpeedMpS, !SpeedIsMph) > 5)
                         {
                             if (Locomotive.AccelerationMpSS < a - 0.02 && deltaSpeedMpS > 0.8f) target = 100;
                             else if ((Locomotive.AccelerationMpSS < a - 0.02 && CCThrottleOrDynBrakePercent < demandedPercent) ||
@@ -1486,41 +1475,116 @@ namespace Orts.Simulation.RollingStocks.SubSystems
             }
         }
 
-        float CalculateTractionDemand(float speedErrorMpS, float speedCoefficient, float maxPercent, float accelerationLimitMpSS)
+        float GetThrottleLimitPercent(float speedMpS, out float accelerationLimitMpSS)
         {
-            var locomotives = Locomotive.Train.Cars.OfType<MSTSLocomotive>()
-                .Where(loco => (loco == Locomotive || Locomotive.RemoteControlGroup >= 0 && loco.RemoteControlGroup == Locomotive.RemoteControlGroup) &&
-                    loco.LocomotivePowerSupply?.MainPowerSupplyOn == true && loco.Direction != Direction.N).ToArray();
+            float limit = SelectedMaxThrottlePercent;
+            int step = (int)selectedMaxAccelerationStep;
+            accelerationLimitMpSS = !SpeedRegulatorMaxForcePercentUnits && ForceStepsThrottleTable.Count > 0 &&
+                step > 0 && step <= AccelerationTable.Count ? AccelerationTable[step - 1] : 0;
+            if (MaxPowerThreshold > 0)
+            {
+                float speed = MpS.FromMpS(speedMpS, !SpeedIsMph);
+                limit = Math.Max(limit, Math.Min((float)Math.Round(100 * speed / MaxPowerThreshold), 100));
+            }
+            return reducingForce ? Math.Min(limit, PowerReductionValue) : limit;
+        }
+
+        void RegulateForce(float elapsedClockSeconds, float setSpeedMpS, float speedMpS, bool mpcReducingForce)
+        {
+            var cars = Locomotive.Train.Cars;
             float massKg = Locomotive.Train.MassKg;
-            float deliveredForceN = locomotives.Sum(loco => Math.Max(loco.TractionForceN, 0));
-            float downRateNpS = locomotives.Sum(loco => loco.HasCruiseControlForceRamp(false, false, false)
-                ? loco.GetCruiseControlForceChangeNpS(false, false, false)
-                : loco.GetAvailableTractionForceN(1) / Math.Max(ThrottleFullRangeDecreaseTimeSeconds, 0.1f));
+            float accelerationMpSS = RelativeAccelerationMpSS;
+            // Use the consist's motion while rolling. Coupler slack and wheel slip
+            // can make the lead unit's measurements differ from the train's.
+            if (cars.Count > 1 && speedMpS > 1)
+            {
+                float measuredMassKg = 0, weightedSpeed = 0, weightedAcceleration = 0;
+                foreach (var car in cars)
+                {
+                    measuredMassKg += car.MassKG;
+                    weightedSpeed += car.MassKG * Math.Abs(car.SpeedMpS);
+                    weightedAcceleration += car.MassKG * (car.SpeedMpS < 0 ? -car.AccelerationMpSS : car.AccelerationMpSS);
+                }
+                if (measuredMassKg > 0)
+                {
+                    speedMpS = weightedSpeed / measuredMassKg;
+                    accelerationMpSS = weightedAcceleration / measuredMassKg;
+                }
+            }
 
-            // Reducing to the balancing effort uses the ordinary down ramp, not
-            // the faster release-to-zero ramp. Limit approach acceleration so it
-            // can decay within the remaining speed error. Use half the available
-            // jerk to leave margin for demand and acceleration measurement lag.
-            float approachCoefficient = Math.Min(Math.Max(StartReducingSpeedDelta * speedCoefficient, 0), downRateNpS / massKg);
-            float desiredAccelerationMpSS = speedErrorMpS >= 0
-                ? (float)Math.Sqrt(approachCoefficient * speedErrorMpS)
-                : speedErrorMpS / Math.Max(1, deliveredForceN / Math.Max(downRateNpS, 1));
-            if (MaxAccelerationMpSS > 0) desiredAccelerationMpSS = Math.Min(desiredAccelerationMpSS, MaxAccelerationMpSS);
-            if (accelerationLimitMpSS > 0) desiredAccelerationMpSS = Math.Min(desiredAccelerationMpSS, accelerationLimitMpSS);
-            AccelerationDemandMpSS = desiredAccelerationMpSS;
+            var controlledLocomotives = cars.OfType<MSTSLocomotive>()
+                .Where(loco => (loco == Locomotive || Locomotive.RemoteControlGroup >= 0 && loco.RemoteControlGroup == Locomotive.RemoteControlGroup) &&
+                    loco.Direction != Direction.N).ToArray();
+            var poweredLocomotives = controlledLocomotives.Where(loco => loco.LocomotivePowerSupply?.MainPowerSupplyOn == true).ToArray();
+            var brakingLocomotives = controlledLocomotives.Where(loco => loco.LocomotivePowerSupply?.DynamicBrakeAvailable == true).ToArray();
 
-            // Measured acceleration accounts for train resistance and gradients.
-            // Keep their balancing effort instead of repeatedly asking for zero.
-            float requiredForceN = Math.Max(0, deliveredForceN + massKg * (desiredAccelerationMpSS - RelativeAccelerationMpSS));
+            // Subtract the force accelerating the train to estimate what would
+            // hold its speed. Average this estimate to absorb measurement lag.
+            float deliveredForceN = controlledLocomotives.Sum(loco => loco.TractionForceN - loco.DynamicBrakeForceN);
+            float measuredBalanceN = deliveredForceN - massKg * accelerationMpSS;
+            float weight = elapsedClockSeconds / (BalancingForceFilterTimeS + elapsedClockSeconds);
+            balancingForceN = balancingForceN.HasValue ? balancingForceN.Value + weight * (measuredBalanceN - balancingForceN.Value) : measuredBalanceN;
+
+            float speedErrorMpS = setSpeedMpS - speedMpS;
+            bool slowing = speedErrorMpS < 0;
+            float reducingSpeedDelta = slowing && StartReducingSpeedDeltaDownwards > 0 ? StartReducingSpeedDeltaDownwards : StartReducingSpeedDelta;
+            var locomotives = slowing ? brakingLocomotives : poweredLocomotives;
+            float releaseTimeS = slowing ? DynamicBrakeFullRangeDecreaseTimeSeconds : ThrottleFullRangeDecreaseTimeSeconds;
+            float downRateNpS = locomotives.Sum(loco => loco.HasCruiseControlForceRamp(slowing, false, false)
+                ? loco.GetCruiseControlForceChangeNpS(slowing, false, false)
+                : loco.GetCruiseControlDemandForceN(slowing, 100) / Math.Max(releaseTimeS, 0.1f));
+
+            // Use a proportional correction near the set speed, where the
+            // square-root approach curve reacts too strongly to small errors.
+            // Farther out, limit acceleration so the ordinary ramp can shed it.
+            float speedError = Math.Abs(speedErrorMpS);
+            float speedCoefficient = Math.Max(MpS.FromMpS(speedMpS, !SpeedIsMph) / 100 * 1.2f, 1);
+            float approachCoefficient = Math.Max(reducingSpeedDelta * speedCoefficient, 0);
+            if (downRateNpS > 0)
+                approachCoefficient = Math.Min(approachCoefficient, downRateNpS / massKg);
+            float acceleration = Math.Min(speedError / SpeedCorrectionTimeS, (float)Math.Sqrt(approachCoefficient * speedError));
+            float throttleLimit = GetThrottleLimitPercent(speedMpS, out float accelerationLimitMpSS);
+            float accelerationLimit = slowing ? MaxDecelerationMpSS : MaxAccelerationMpSS;
+            if (accelerationLimit > 0)
+                acceleration = Math.Min(acceleration, accelerationLimit);
+            if (!slowing && accelerationLimitMpSS > 0)
+                acceleration = Math.Min(acceleration, accelerationLimitMpSS);
+            AccelerationDemandMpSS = slowing ? -acceleration : acceleration;
+
+            float requiredForceN = balancingForceN.Value + massKg * AccelerationDemandMpSS;
+            float target = 0;
+            if (requiredForceN > 0 && setSpeedMpS > 0)
+            {
+                if (mpcReducingForce)
+                    throttleLimit = Math.Min(Math.Max(CCThrottleOrDynBrakePercent, 0), SelectedMaxThrottlePercent);
+                target = GetDemandPercent(poweredLocomotives, false, requiredForceN, Math.Min(throttleLimit, Locomotive.MaxThrottlePercent));
+            }
+            else if (requiredForceN < 0 && Locomotive.DynamicBrakeAvailable && UseDynBrake && speedMpS > 0)
+            {
+                float brakeLimit = DynamicBrakeIsSelectedForceDependant ? SelectedMaxAccelerationPercent : 100;
+                brakeLimit = Math.Min(brakeLimit, Locomotive.MaxDynamicBrakePercent);
+                // Enforce a lowered force-selector limit immediately, as in legacy regulation.
+                CCThrottleOrDynBrakePercent = Math.Max(CCThrottleOrDynBrakePercent, -brakeLimit);
+                target = -GetDemandPercent(brakingLocomotives, true, -requiredForceN, brakeLimit);
+            }
+            if (target > CCThrottleOrDynBrakePercent)
+                IncreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, target);
+            else if (target < CCThrottleOrDynBrakePercent)
+                DecreaseForce(ref CCThrottleOrDynBrakePercent, elapsedClockSeconds, target);
+        }
+
+        static float GetDemandPercent(MSTSLocomotive[] locomotives, bool braking, float requiredForceN, float maxPercent)
+        {
             maxPercent = MathHelper.Clamp(maxPercent, 0, 100);
-            if (requiredForceN <= 0) return 0;
-            if (requiredForceN >= locomotives.Sum(loco => loco.GetAvailableTractionForceN(maxPercent / 100))) return maxPercent;
+            float maxForceN = locomotives.Sum(loco => loco.GetCruiseControlDemandForceN(braking, maxPercent));
+            if (maxForceN <= 0) return 0;
+            if (requiredForceN >= maxForceN) return maxPercent;
 
             float lowPercent = 0, highPercent = maxPercent;
             for (int i = 0; i < 24; i++)
             {
                 float middlePercent = (lowPercent + highPercent) / 2;
-                float forceN = locomotives.Sum(loco => loco.GetAvailableTractionForceN(middlePercent / 100));
+                float forceN = locomotives.Sum(loco => loco.GetCruiseControlDemandForceN(braking, middlePercent));
                 if (forceN < requiredForceN) lowPercent = middlePercent;
                 else highPercent = middlePercent;
             }

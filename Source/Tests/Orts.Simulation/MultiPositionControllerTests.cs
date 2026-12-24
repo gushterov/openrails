@@ -391,6 +391,85 @@ namespace Tests.Orts.Simulation
         }
 
         [Theory]
+        [InlineData(30, false)]
+        [InlineData(120, false)]
+        [InlineData(30, true)]
+        [InlineData(120, true)]
+        public void AutomaticVLowersTractionOnlyWhenTheSelectedLimitRequiresIt(int updatesPerSecond, bool usePhysicalRamps)
+        {
+            var (controller, locomotive) = CreateRunningRegulator();
+            var cruiseControl = locomotive.CruiseControl;
+            locomotive.EventHandlers = new();
+            locomotive.SpeedMpS = locomotive.AbsSpeedMpS = locomotive.WheelSpeedMpS = locomotive.AbsWheelSpeedMpS =
+                locomotive.AbsTractionSpeedMpS = 10;
+            if (usePhysicalRamps)
+            {
+                locomotive.Train.MassKg = 220000;
+                locomotive.MaxSpeedMpS = 45;
+                locomotive.MaxPowerW = 5000000;
+                locomotive.LocomotivePowerSupply.MainPowerSupplyState = ORTS.Scripting.Api.PowerSupplyState.PowerOn;
+                locomotive.TractionForceN = locomotive.MaxForceN * 0.6f;
+                typeof(MSTSLocomotive).GetField("TractionForceRampDownNpS", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(locomotive, 14000f);
+                typeof(MSTSLocomotive).GetField("TractionForceRampDownToZeroNpS", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(locomotive, 25000f);
+            }
+            float step = 1f / updatesPerSecond;
+            controller.PositionsList.Insert(0, new MultiPositionController.Position("Drive", "Stable", ""));
+            controller.DoMovement(MultiPositionController.Movement.Forward);
+            controller.Update(0);
+            UpdateRegulatorAndMPC(controller, locomotive, step);
+            controller.DoMovement(MultiPositionController.Movement.Aft);
+            controller.Update(0);
+
+            for (int frame = 0; frame < updatesPerSecond; frame++)
+            {
+                UpdateRegulatorAndMPC(controller, locomotive, step);
+                Assert.InRange(cruiseControl.ThrottlePercent.Value, 59.99f, 60.01f);
+            }
+            Assert.InRange(cruiseControl.SelectedMaxAccelerationPercent, 63.32f, 63.35f);
+
+            for (int frame = 0; frame < 2 * updatesPerSecond; frame++)
+            {
+                float previousThrottle = cruiseControl.ThrottlePercent.Value;
+                UpdateRegulatorAndMPC(controller, locomotive, step);
+                Assert.InRange(cruiseControl.ThrottlePercent.Value, 29.99f, previousThrottle + 0.001f);
+            }
+            float reducedThrottle = cruiseControl.ThrottlePercent.Value;
+            Assert.InRange(reducedThrottle, 29.99f, 30.6f);
+
+            controller.DoMovement(MultiPositionController.Movement.Forward);
+            for (int frame = 0; frame < updatesPerSecond; frame++)
+            {
+                UpdateRegulatorAndMPC(controller, locomotive, step);
+                Assert.InRange(cruiseControl.ThrottlePercent.Value, 29.99f, reducedThrottle + 0.001f);
+            }
+
+            if (usePhysicalRamps)
+                typeof(MSTSLocomotive).GetField("TractionForceRampDownNpS", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(locomotive, 3500f);
+            controller.DoMovement(MultiPositionController.Movement.Aft);
+            bool releasedResidualTraction = false;
+            float maximumReleasePerSampleN = 25000f * (cruiseControl.SamplingPeriodS + step);
+            for (int frame = 0; frame < 3 * updatesPerSecond; frame++)
+            {
+                float previousThrottle = cruiseControl.ThrottlePercent.Value;
+                UpdateRegulatorAndMPC(controller, locomotive, step);
+                Assert.InRange(cruiseControl.ThrottlePercent.Value, 0, previousThrottle + 0.001f);
+                if (usePhysicalRamps && cruiseControl.SelectedMaxAccelerationPercent == 0 && previousThrottle > 1)
+                {
+                    float previousForceN = locomotive.GetAvailableTractionForceN(previousThrottle / 100);
+                    float forceN = locomotive.GetAvailableTractionForceN(cruiseControl.ThrottlePercent.Value / 100);
+                    Assert.InRange(previousForceN - forceN, 0, maximumReleasePerSampleN + 1);
+                    releasedResidualTraction = true;
+                }
+            }
+            Assert.Equal(usePhysicalRamps, releasedResidualTraction);
+            Assert.Equal(0f, cruiseControl.SelectedMaxAccelerationPercent);
+            Assert.Equal(0f, cruiseControl.ThrottlePercent);
+        }
+
+        [Theory]
         [InlineData(ControllerPosition.DynamicBrakeIncrease, 30)]
         [InlineData(ControllerPosition.DynamicBrakeIncrease, 120)]
         [InlineData(ControllerPosition.DynamicBrakeIncreaseFast, 30)]
@@ -399,9 +478,9 @@ namespace Tests.Orts.Simulation
         {
             var (controller, locomotive) = CreateRunningRegulator();
             float elapsedSeconds = 1f / updatesPerSecond;
-            for (int frame = 0; frame < updatesPerSecond; frame++)
+            for (int frame = 0; frame < 2 * updatesPerSecond; frame++)
                 UpdateRegulatorAndMPC(controller, locomotive, elapsedSeconds);
-            Assert.InRange(locomotive.CruiseControl.CCThrottleOrDynBrakePercent, 43.32f, 43.35f);
+            Assert.InRange(locomotive.CruiseControl.CCThrottleOrDynBrakePercent, 46.65f, 47.25f);
             float remainingThrottle = locomotive.CruiseControl.CCThrottleOrDynBrakePercent;
             float remainingForceLimit = locomotive.CruiseControl.SelectedMaxAccelerationPercent;
 

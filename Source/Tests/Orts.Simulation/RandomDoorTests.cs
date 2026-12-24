@@ -132,6 +132,77 @@ namespace Tests.Orts.Simulation
                 .Where(door => !door.SelectedThisRelease), door => Assert.Equal(DoorState.Closed, door.State));
         }
 
+        // lead: car with the active cab; rearCab: the driver uses its rear cab.
+        [Theory]
+        [InlineData(4, 0, false, false, 0, "A")]
+        [InlineData(4, 3, false, false, 3, "B")]
+        [InlineData(4, 3, false, true, 3, "B")]
+        [InlineData(4, 0, true, false, 0, "E")]
+        [InlineData(4, 3, true, false, 3, "D")]
+        [InlineData(1, 0, false, false, 0, "A")]
+        [InlineData(1, 0, false, true, 0, "B")]
+        public void FirstDoorwayAtDriversEndAlwaysOpensAfterMaximumDelay(int count, int lead, bool flipped, bool rearCab,
+            int expectedCar, string expectedGroup)
+        {
+            var cars = CreateTrain(count);
+            var train = cars[0].Train;
+            train.LeadLocomotiveIndex = lead;
+            cars[lead].Flipped = flipped;
+            cars[lead].UsingRearCab = rearCab;
+            foreach (var side in cars.SelectMany(car => new[] { car.Doors.LeftDoor, car.Doors.RightDoor }))
+                side.RandomOpenDelayMaxS = 15;
+            var owner = flipped ? cars[expectedCar].Doors.LeftDoor : cars[expectedCar].Doors.RightDoor;
+            var first = owner.Doorways.Single(door => door.Group == expectedGroup);
+            for (int release = 0; release < 50; release++)
+            {
+                train.SetDoors(DoorSide.Right, true);
+                Assert.True(first.SelectedThisRelease);
+                Update(cars, 14.9f);
+                Assert.Equal(DoorState.Closed, first.State);
+                Update(cars, 0.2f);
+                Assert.Equal(DoorState.Opening, first.State);
+                train.SetDoors(DoorSide.Right, false);
+                Update(cars, 100);
+            }
+        }
+
+        [Fact]
+        public void FirstDoorwayKeepsMaximumDelayWhenReleasedWhileClosingAndResumed()
+        {
+            var car = SingleDoorCar();
+            car.Doors.RightDoor.RandomOpenDelayMaxS = 15;
+            car.Doors.RightDoor.SetDoor(true);
+            car.Doors.Update(16.5f);
+            car.Doors.RightDoor.SetDoor(false);
+            car.Doors.RightDoor.SetDoor(true);
+            Assert.Equal(DoorState.Closing, car.Doors.RightDoor.State);
+            var restored = SingleDoorCar();
+            restored.Doors.Copy(car.Doors);
+            using var reader = new BinaryReader(new MemoryStream(Save(car.Doors)));
+            restored.Doors.Restore(reader);
+            restored.Doors.Update(16.9f); // 2 s closing, then the 15 s delay.
+            Assert.Equal(DoorState.Closed, restored.Doors.RightDoor.State);
+            restored.Doors.Update(0.2f);
+            Assert.Equal(DoorState.Opening, restored.Doors.RightDoor.State);
+        }
+
+        [Fact]
+        public void PatternDependsOnSessionSeed()
+        {
+            string Pattern(uint seed)
+            {
+                var cars = CreateTrain(4);
+                typeof(Simulator).GetProperty(nameof(Simulator.DoorRandomSeed)).SetValue(cars[0].Simulator, seed);
+                cars[0].Train.SetDoors(DoorSide.Right, true);
+                return string.Concat(cars.SelectMany(car => car.Doors.RightDoor.Doorways)
+                    .Select(door => door.SelectedThisRelease ? '1' : '0'));
+            }
+            Assert.Equal(Pattern(12345), Pattern(12345));
+            var patterns = Enumerable.Range(1, 200).Select(seed => Pattern((uint)seed * 7919)).ToArray();
+            Assert.True(patterns.Distinct().Count() > 40);
+            Assert.Equal(Enumerable.Range(1, 8), patterns.Select(p => p.Count(c => c == '1')).Distinct().OrderBy(n => n));
+        }
+
         [Fact]
         public void DoorOpensOnceHoldsForDurationThenStaysClosedUntilAnotherRelease()
         {

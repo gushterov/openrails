@@ -19,7 +19,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Orts.Common;
+using Orts.MultiPlayer;
 using Orts.Parsers.Msts;
+using Orts.Simulation.Physics;
 using ORTS.Common;
 using ORTS.Scripting.Api;
 
@@ -405,11 +407,15 @@ namespace Orts.Simulation.RollingStocks.SubSystems
 
         // Called once for each requested train side, so the guarantee is across the
         // whole side of the consist rather than forcing an opening on every car.
+        // The first doorway is the train master's: it always opens, after the maximum
+        // delay, to give the departure signal.
         internal static void ReleaseDoors(IEnumerable<Door> doors)
         {
             var releasing = doors.Where(door => door.ReleaseMode && !door.Locked && !door.Released
                 && door.DoorwayList.Count > 0).ToArray();
             var candidates = new List<(Door Owner, Doorway Doorway)>();
+            // Multiplayer clients only exchange the release command, so they need a common seed.
+            uint sessionSeed = MPManager.IsMultiPlayer() ? 0 : releasing.FirstOrDefault()?.Simulator.DoorRandomSeed ?? 0;
             uint selectionSeed = 2166136261;
             foreach (var owner in releasing)
             {
@@ -417,7 +423,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
                 owner.ReleaseSequence++;
                 foreach (var door in owner.DoorwayList)
                 {
-                    uint seed = 2166136261;
+                    uint seed = 2166136261 ^ sessionSeed;
                     // CarID is preserved by multiplayer even when numeric UiD differs.
                     string identity = owner.Wagon.CarID + ":" + (int)owner.Side + ":" + door.Group;
                     if (string.IsNullOrEmpty(owner.Wagon.CarID) || owner.Wagon.CarID == "AI")
@@ -434,9 +440,12 @@ namespace Orts.Simulation.RollingStocks.SubSystems
             if (candidates.Count == 0) return; // Locked, already released, or no configured doorways.
             if (selectionSeed == 0) selectionSeed = 1;
             int count = 1 + (int)(NextRandom(ref selectionSeed) % (uint)candidates.Count);
+            var first = FirstDoorway(releasing);
+            first.RandomState = MaxDelayState;
             for (int i = 0; i < count; i++)
             {
-                int index = i + (int)(NextRandom(ref selectionSeed) % (uint)(candidates.Count - i));
+                int index = i == 0 ? candidates.FindIndex(candidate => candidate.Doorway == first)
+                    : i + (int)(NextRandom(ref selectionSeed) % (uint)(candidates.Count - i));
                 var selected = candidates[index];
                 candidates[index] = candidates[i];
                 candidates[i] = selected;
@@ -447,6 +456,30 @@ namespace Orts.Simulation.RollingStocks.SubSystems
             foreach (var owner in releasing) owner.ConfirmCommand(true);
         }
 
+        // Frontmost doorway as seen from the driver's end of the train. Doorway letters
+        // run from the front to the rear of each car.
+        static Doorway FirstDoorway(Door[] releasing)
+        {
+            bool fromRear = DriverAtRear(releasing[0].Wagon.Train);
+            var owner = fromRear ? releasing[releasing.Length - 1] : releasing[0];
+            var doorways = owner.DoorwayList.OrderBy(door => door.Group, StringComparer.Ordinal);
+            return fromRear ^ owner.Wagon.Flipped ? doorways.Last() : doorways.First();
+        }
+
+        static bool DriverAtRear(Train train)
+        {
+            var lead = train?.LeadLocomotive;
+            if (lead == null) return false;
+            int fromFront = train.LeadLocomotiveIndex;
+            int fromBack = train.Cars.Count - 1 - fromFront;
+            // In the middle of the train, including a single railcar, use the occupied cab.
+            return fromFront == fromBack ? lead.Flipped ^ lead.GetCabFlipped() : fromFront > fromBack;
+        }
+
+        // Never produced by NextRandom, so it can mark the doorway which always waits for
+        // the maximum delay. Being the RandomState, the mark is kept in saved games.
+        const uint MaxDelayState = 0;
+
         static uint NextRandom(ref uint value)
         {
             value ^= value << 13;
@@ -455,7 +488,7 @@ namespace Orts.Simulation.RollingStocks.SubSystems
             return value;
         }
 
-        float NextOpenDelay(Doorway door) => RandomOpenDelayMinS
+        float NextOpenDelay(Doorway door) => door.RandomState == MaxDelayState ? RandomOpenDelayMaxS : RandomOpenDelayMinS
             + (RandomOpenDelayMaxS - RandomOpenDelayMinS) * (NextRandom(ref door.RandomState) / 4294967296f);
 
         bool OpeningAllowed => !Locked && !(Wagon.Train?.LeadLocomotive is MSTSLocomotive lead

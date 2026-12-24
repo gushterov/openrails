@@ -2720,7 +2720,7 @@ namespace Orts.Simulation.RollingStocks
             return rate;
         }
 
-        float GetCruiseControlDemandForceN(bool dynamicBrake, float percent) => dynamicBrake
+        internal float GetCruiseControlDemandForceN(bool dynamicBrake, float percent) => dynamicBrake
             ? GetAvailableDynamicBrakeForceN(percent / 100)
             : GetAvailableTractionForceN(percent / 100);
 
@@ -5145,7 +5145,13 @@ namespace Orts.Simulation.RollingStocks
             {
                 if (target > TrainBrakeController.CurrentValue)
                 {
-                    StartTrainBrakeIncrease(target);
+                    // A recorded move from Release to a hold notch is an
+                    // immediate valve selection, with no brake application.
+                    if (TrainBrakeController.TrainBrakeControllerState == ControllerState.Release &&
+                        TrainBrakeController.Notches.Any(notch => notch.Value == target && IsTrainBrakeHold(notch.Type)))
+                        SetTrainBrakeValue(target.Value, recordCommand: false);
+                    else
+                        StartTrainBrakeIncrease(target);
                 }
             }
             else
@@ -5184,15 +5190,23 @@ namespace Orts.Simulation.RollingStocks
             return s;
         }
 
-        public void SetTrainBrakeValue(float value)
+        static bool IsTrainBrakeHold(ControllerState state) => state == ControllerState.Running || state == ControllerState.Neutral;
+
+        public void SetTrainBrakeValue(float value) => SetTrainBrakeValue(value, recordCommand: true);
+
+        void SetTrainBrakeValue(float value, bool recordCommand)
         {
             var controller = TrainBrakeController;
             var oldValue = controller.IntermediateValue;
+            var oldState = controller.TrainBrakeControllerState;
             var change = controller.SetValue(value);
             if (change != 0)
             {
-                new TrainBrakeCommand(Simulator.Log, change > 0, controller.CurrentValue, Simulator.ClockTime);
-                if (change > 0 && CruiseControl != null && ( CruiseControl.TrainBrakeCommandHasPriorityOverCruiseControl || CruiseControl.TrainBrakeCommandHasPriorityOverAcceleratingCruiseControl)) 
+                if (recordCommand)
+                    new TrainBrakeCommand(Simulator.Log, change > 0, controller.CurrentValue, Simulator.ClockTime);
+                bool holdingReleasePressure = oldState == ControllerState.Release && IsTrainBrakeHold(controller.TrainBrakeControllerState);
+                if (change > 0 && !holdingReleasePressure && CruiseControl != null &&
+                    (CruiseControl.TrainBrakeCommandHasPriorityOverCruiseControl || CruiseControl.TrainBrakeCommandHasPriorityOverAcceleratingCruiseControl))
                     CruiseControl.TrainBrakePriority = true;
                 SignalEvent(Event.TrainBrakeChange);
             }

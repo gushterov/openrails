@@ -213,6 +213,67 @@ namespace Tests.Orts.Simulation
         }
 
         [Theory]
+        [InlineData(ControllerState.Running)]
+        [InlineData(ControllerState.Neutral)]
+        public void MpcBrakeHoldKeepsCruiseTractionAndReplaysWithoutApplyingBrakes(ControllerState holdState)
+        {
+            var (locomotive, _, log) = CreateLocomotive();
+            var brake = new ScriptedBrakeController(locomotive) { MaximumValue = 1, StepSize = 0.05f };
+            locomotive.TrainBrakeController = brake;
+            brake.Notches.Add(new MSTSNotch(0, false, (int)ControllerState.Release));
+            brake.Notches.Add(new MSTSNotch(0.25f, false, (int)holdState));
+            brake.Notches.Add(new MSTSNotch(0.8f, false, (int)ControllerState.Apply));
+            brake.Initialize();
+            brake.Update(0);
+
+            locomotive.Train.Cars = new List<TrainCar> { locomotive };
+            locomotive.Train.LeadLocomotiveIndex = 0;
+            locomotive.BrakeSystem = new AirSinglePipe(locomotive) { BrakeLine1PressurePSI = brake.MaxPressurePSI };
+            locomotive.SpeedMpS = locomotive.AbsSpeedMpS = locomotive.WheelSpeedMpS = locomotive.AbsWheelSpeedMpS = 10;
+            locomotive.MaxForceN = 70000;
+            var cruise = locomotive.CruiseControl = new CruiseControl(locomotive)
+            {
+                SpeedRegMode = CruiseControl.SpeedRegulatorMode.Auto,
+                SpeedRegulatorMaxForcePercentUnits = true,
+                UseThrottleAsForceSelector = true,
+                SelectedMaxAccelerationPercent = 80,
+                SelectedSpeedMpS = 10,
+                CCThrottleOrDynBrakePercent = 60,
+            };
+            var mpc = new MultiPositionController(locomotive) { CanControlTrainBrake = true, controllerBinding = ControllerBinding.Throttle };
+            locomotive.MultiPositionControllers = new List<MultiPositionController> { mpc };
+            mpc.PositionsList.Add(new MultiPositionController.Position("Drive", "Default", ""));
+            mpc.PositionsList.Add(new MultiPositionController.Position("Neutral", "Stable", ""));
+            mpc.Initialize();
+            mpc.Update(0);
+
+            mpc.DoMovement(MultiPositionController.Movement.Aft);
+            mpc.Update(0.05f);
+            Assert.Equal(holdState, brake.TrainBrakeControllerState);
+            Assert.False(cruise.TrainBrakePriority);
+            cruise.Update(0.05f);
+            Assert.Equal(60f, cruise.ThrottlePercent);
+            var holdCommand = Assert.IsType<TrainBrakeCommand>(Assert.Single(log.CommandList));
+
+            brake.SetValue(0);
+            Assert.Equal(ControllerState.Release, brake.TrainBrakeControllerState);
+            holdCommand.Redo();
+            Assert.Equal(holdState, brake.TrainBrakeControllerState);
+            Assert.False(cruise.TrainBrakePriority);
+            Assert.Single(log.CommandList);
+
+            locomotive.BrakeSystem.BrakeLine1PressurePSI -= 2;
+            cruise.Update(0.05f);
+            Assert.Equal(0f, cruise.ThrottlePercent);
+            locomotive.BrakeSystem.BrakeLine1PressurePSI = brake.MaxPressurePSI;
+            cruise.CCThrottleOrDynBrakePercent = 60;
+            locomotive.SetTrainBrakeValue(0.8f);
+            Assert.True(cruise.TrainBrakePriority);
+            cruise.Update(0.05f);
+            Assert.Equal(0f, cruise.ThrottlePercent);
+        }
+
+        [Theory]
         [InlineData(true, 0)]
         [InlineData(false, 0)]
         [InlineData(true, 100)]

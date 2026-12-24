@@ -61,6 +61,10 @@ namespace Orts.Simulation
 
         public static GettextResourceManager Catalog { get; private set; }
         public static Random Random { get; private set; }
+        /// <summary>
+        /// Varies the random passenger door pattern between sessions.
+        /// </summary>
+        public uint DoorRandomSeed { get; private set; }
         public static double Resolution = 1000000; // resolution for calculation of random value with a pseudo-gaussian distribution
         public const float MaxStoppedMpS = 0.1f; // stopped is taken to be a speed less than this 
 
@@ -265,6 +269,7 @@ namespace Orts.Simulation
         {
             Catalog = new GettextResourceManager("Orts.Simulation");
             Random = deterministic ? new Random(0) : new Random();
+            DoorRandomSeed = deterministic ? 0 : (uint)Random.Next();
 
             MPManager.Simulator = this;
 

@@ -1894,6 +1894,13 @@ may have no selected doorways. Each selected doorway opens after its own random
 delay, stays fully open for ``OpenDuration``, and closes automatically. It opens
 only once during that release. Unselected doorways stay closed.
 
+The first doorway is the train master's door: it is selected on every release and
+always waits for the full ``RandomOpenDelayMax``, simulating the departure signal.
+It is the frontmost eligible doorway at the driver's end of the train, on the
+released side. Doorway letters are taken to run from the front to the rear of each
+car, so it is doorway A or D of an unreversed car at the front of the train. The
+chosen number of doorways includes this one; the others are drawn at random.
+
 For the four-car BDZ 34 EMU with two double doorways per side of each car, add
 this block to each car's ``Wagon`` section, merging any existing ``ORTSDoors``
 settings::
@@ -1943,9 +1950,11 @@ active while any side is released. Train-control scripts can query
 ``AreDoorsReleased(DoorSide)`` separately from the physical ``CurrentDoorState``.
 Saved games preserve the chosen subset, remaining timers, and completed openings.
 Saves using release mode require a build supporting it; manual mode retains its
-original save format. Matching multiplayer car identities and configuration use
-repeatable selections and delays via the existing door messages; network latency
-can still shift the start of animations. Sounds use the existing wagon-level
+original save format. The random pattern differs each time an activity is started,
+and for new releases after resuming a save. In multiplayer it is instead repeatable:
+matching car identities and configuration give all players the same selections and
+delays via the existing door messages; network latency can still shift the start of
+animations. Sounds use the existing wagon-level
 ``DoorOpen`` and ``DoorClose`` events.
 
 Door indications and interlocks

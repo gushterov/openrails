@@ -160,11 +160,12 @@ described in :ref:`physics`. Rates derived from ``RunUpTimeToMaxForce`` also app
 CC smoothly changes the requested throttle or dynamic brake percentage using
 these rates and the locomotive's force curve at the current speed. This also
 smooths cab instruments and sounds driven by throttle percentage. Actual effort
-continues to obey the physical force and power limits. On the approach to the
-selected speed, CC uses the ordinary traction ramp-down rate and estimates the
-effort needed to balance train resistance, so it can taper power toward that
-effort instead of repeatedly releasing all traction. Dynamic brake anticipation
-accounts for demand release time and any remaining delivered force.
+continues to obey the physical force and power limits. CC estimates the effort
+needed to balance the grade and train resistance from the effort already
+delivered and the motion of the consist. Near the selected speed, it makes
+small adjustments around that estimate to hold steady traction uphill or
+dynamic braking downhill. On the approach to the selected speed, the ordinary
+ramp-down rate limits how quickly CC asks the train to close the speed gap.
 
 While a brake or train-control-system traction cutoff is active, CC holds its
 applied traction demand at zero instead of accumulating demand behind the cutoff.
@@ -305,13 +306,13 @@ MPC is connected. Controllers linked may be either "Throttle" or
 "SelectedSpeed".
 
 For a throttle-bound MPC with ``UseThrottleAsForceSelector ( True )`` in Auto
-mode, Neutral reduces the selected MaxAccel toward zero and gradually releases
-braking applied automatically by CC, including when the train is above its set
-speed. The automatic brake release uses
-``DynamicBrakeFullRangeDecreaseTimeSeconds`` and continues after MaxAccel reaches
-zero. Braking applied manually with the MPC is held in Neutral. Entering a
-dynamic-brake increase position before MaxAccel has reached zero holds the
-remaining demand; manual brake increase is permitted once MaxAccel is zero.
+mode, Neutral reduces the selected MaxAccel toward zero. CC can hold existing
+traction within that limit and ramps it down as the limit falls. It can still
+regulate downhill speed while MaxAccel is positive. When MaxAccel reaches
+zero, any remaining automatic traction or braking ramps down to zero. Braking
+applied manually with the MPC is held in Neutral. Entering a dynamic-brake
+increase position before MaxAccel reaches zero holds the remaining demand.
+Manual brake increase is permitted once MaxAccel and traction have been reduced.
 
 The boolean parameter *CanControlTrainBrake*, which is false by 
 default, is optional.

@@ -1646,7 +1646,7 @@ namespace Orts.Viewer3D.RollingStock
             }
             // Controls supply the exact movement performed this update, including the
             // final return to park. SortIndex still draws rain below the visible blades.
-            _Rain?.PrepareFrame(frame, _Locomotive.CabViewList[i].CVFFile, _Location, _CabTexture,
+            _Rain?.PrepareFrame(frame, _Locomotive.CabViewList[i].CVFFile, _Location, _CabTexture, Dark,
                 elapsedTime.ClockSeconds, _Locomotive.Wiper);
         }
 

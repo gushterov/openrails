@@ -22,6 +22,7 @@ float RainTime;
 float Wetness;
 float PaneAspect;
 float Daylight;
+float NightMode; // 1 while the cab uses its night appearance, otherwise 0.
 
 float Hash(float2 p)
 {
@@ -71,6 +72,8 @@ float4 RainPS(float4 position : SV_POSITION, float4 color : COLOR0, float2 uv : 
     float highlight = max(beads.y, runners.y);
     // A darker rim and brighter glint keep the beads distinct over both sky and scenery.
     float brightness = lerp(0.065, 0.28, Daylight) + highlight * lerp(0.3, 0.7, Daylight);
+    // Match the dark cab, which also switches to night in tunnels and around dusk and dawn.
+    brightness = lerp(brightness, 0.025 + highlight * 0.12, NightMode);
     return float4(brightness * float3(0.91, 0.96, 1), coverage * glass * saturate(Wetness * 4) * 0.75);
 }
 

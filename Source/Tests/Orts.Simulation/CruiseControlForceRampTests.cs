@@ -288,27 +288,102 @@ namespace Tests.Orts.Simulation
             Assert.True(locomotive.CruiseControl.CCThrottleOrDynBrakePercent > 0);
         }
 
-        [Fact]
-        public void BalancingEffortIncludesOnlyLocomotivesOnTheSameControlGroupAndHonorsTheForceLimit()
+        [Theory]
+        [InlineData(0, 100, 25)]
+        [InlineData(0, 10, 10)]
+        [InlineData(1, 100, 0)]
+        public void BalancingEffortIncludesOnlyLocomotivesOnTheSameControlGroupAndHonorsTheForceLimit(
+            int helperGroup, float forceLimit, float expectedDemand)
         {
             var lead = CreateLocomotive();
+            ConfigureBrakePipe(lead);
             var helper = CreateLocomotive();
             helper.Train = lead.Train;
             lead.Train.Cars.Add(helper);
-            lead.RemoteControlGroup = helper.RemoteControlGroup = 0;
+            lead.RemoteControlGroup = 0;
+            helper.RemoteControlGroup = helperGroup;
+            lead.TrainControlSystem = new ScriptedTrainControlSystem(lead);
+            SetTractionAuthorization(lead, true);
             lead.Train.MassKg = 1000000;
             lead.TractionForceN = helper.TractionForceN = 100000;
             lead._AccelerationMpSS = 0.1f;
-            SetRate(lead, "TractionForceRampDownNpS", 20000);
-            SetRate(helper, "TractionForceRampDownNpS", 20000);
-            var calculate = typeof(CruiseControl).GetMethod("CalculateTractionDemand", BindingFlags.Instance | BindingFlags.NonPublic);
+            lead.CruiseControl.SelectedSpeedMpS = 10;
+            lead.CruiseControl.SelectedMaxAccelerationPercent = forceLimit;
+            SetRate(lead, "TractionForceRampUpNpS", 100000);
             // 200 kN delivered minus 100 kN accelerating the train leaves 100 kN
             // to hold speed: 50 kN per engine, or 25% on these nonlinear curves.
-            float target = (float)calculate.Invoke(lead.CruiseControl, new object[] { 0f, 1f, 100f, 0f });
-            Assert.InRange(target, 24.999f, 25.001f);
-            Assert.Equal(10f, (float)calculate.Invoke(lead.CruiseControl, new object[] { 0f, 1f, 10f, 0f }));
-            helper.RemoteControlGroup = 1;
-            Assert.Equal(0f, (float)calculate.Invoke(lead.CruiseControl, new object[] { 0f, 1f, 100f, 0f }));
+            lead.CruiseControl.CalculateRequiredForce(1, 10);
+            Assert.InRange(lead.CruiseControl.CCThrottleOrDynBrakePercent, expectedDemand - 0.001f, expectedDemand + 0.001f);
+        }
+
+        [Theory]
+        [InlineData(30, false, -0.12f)]
+        [InlineData(120, false, 0.12f)]
+        [InlineData(30, true, -0.12f)]
+        [InlineData(120, true, 0.12f)]
+        public void HoldsGradeEffortThroughSmallSpeedErrorsAndCouplerMotion(int updatesPerSecond, bool downhill, float speedOffset)
+        {
+            const float setSpeed = 60f / 3.6f;
+            const float gradeForceN = 20000;
+            const float trainMassKg = 220000;
+            var locomotive = CreateLocomotive(setSpeed);
+            ConfigureBrakePipe(locomotive);
+            var simulator = (Simulator)FormatterServices.GetUninitializedObject(typeof(Simulator));
+            typeof(TrainCar).GetField(nameof(TrainCar.Simulator)).SetValue(locomotive, simulator);
+            var trailingCar = CreateLocomotive(setSpeed);
+            trailingCar.Train = locomotive.Train;
+            locomotive.Train.Cars.Add(trailingCar);
+            locomotive.Train.MassKg = trainMassKg;
+            locomotive.MassKG = trailingCar.MassKG = trainMassKg / 2;
+            SetRate(locomotive, "TractionForceRampUpNpS", 11000);
+            SetRate(locomotive, "TractionForceRampDownNpS", 11000);
+            SetRate(locomotive, "TractionForceRampDownToZeroNpS", 25000);
+            SetRate(locomotive, "DynamicBrakePowerRampUpWpS", 1000000);
+            SetRate(locomotive, "DynamicBrakeForceRampDownNpS", 11000);
+            var control = locomotive.CruiseControl;
+            control.SelectedSpeedMpS = setSpeed;
+            control.SelectedMaxAccelerationPercent = 50;
+            control.DynamicBrakeIsSelectedForceDependant = true;
+            control.StartReducingSpeedDelta = control.StartReducingSpeedDeltaDownwards = 1;
+            control.DynamicBrakeFullRangeDecreaseTimeSeconds = 6;
+            float sign = downhill ? -1 : 1;
+            control.CCThrottleOrDynBrakePercent = sign * 10;
+            if (downhill) locomotive.DynamicBrakeForceN = gradeForceN;
+            else locomotive.TractionForceN = gradeForceN;
+            float speed = setSpeed + speedOffset;
+            float acceleration = 0;
+            float step = 1f / updatesPerSecond;
+            float sampleTime = 0;
+            for (int frame = 0; frame < 40 * updatesPerSecond; frame++)
+            {
+                float phase = frame * step * 5;
+                float speedVariation = 0.06f * (float)Math.Sin(phase);
+                float accelerationVariation = 0.3f * (float)Math.Cos(phase);
+                locomotive.SpeedMpS = locomotive.WheelSpeedMpS = locomotive.AbsWheelSpeedMpS = speed + speedVariation;
+                trailingCar.SpeedMpS = speed - speedVariation;
+                locomotive._AccelerationMpSS = acceleration + accelerationVariation;
+                trailingCar._AccelerationMpSS = acceleration - accelerationVariation;
+                locomotive.PrevAbsTractionSpeedMpS = locomotive.AbsTractionSpeedMpS;
+                locomotive.AbsTractionSpeedMpS = locomotive.AbsWheelSpeedMpS;
+
+                float previousDemand = sign * control.CCThrottleOrDynBrakePercent;
+                sampleTime += step;
+                if (sampleTime >= control.SamplingPeriodS)
+                {
+                    control.CalculateRequiredForce(sampleTime, locomotive.AbsWheelSpeedMpS);
+                    sampleTime = 0;
+                }
+                float forceN = UpdateForce(locomotive, downhill, previousDemand, step);
+                acceleration = sign * (forceN - gradeForceN) / trainMassKg;
+                speed += acceleration * step;
+                simulator.ClockTime += step;
+                Assert.InRange(sign * control.CCThrottleOrDynBrakePercent, 4, 16);
+                if (frame > 25 * updatesPerSecond)
+                {
+                    Assert.InRange(speed, setSpeed - 0.02f, setSpeed + 0.02f);
+                    Assert.InRange(forceN, gradeForceN - 500, gradeForceN + 500);
+                }
+            }
         }
 
         [Fact]
